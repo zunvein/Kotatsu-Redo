@@ -227,7 +227,7 @@ class AlternativesUseCase @Inject constructor(
 					val searchHelper = searchHelperFactory.create(source)
 					val searchResult = runCatchingCancellable {
 						withSourcePermit(source) {
-							searchHelper(query, SearchKind.TITLE, ignoreNsfwFilter)?.manga
+							searchHelper(query, SearchKind.TITLE, ignoreNsfwFilter = ignoreNsfwFilter)?.manga
 						}
 					}
 					searchResult.exceptionOrNull()?.let { error ->
