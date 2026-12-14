@@ -40,6 +40,16 @@ HUNK_RULES = {
 	'app/src/main/kotlin/org/koitharu/kotatsu/settings/about/AboutSettingsFragment.kt': 'ours',
 	# Version pins are upstream's business - taking ours would freeze the parser build.
 	'gradle/libs.versions.toml': 'theirs',
+	# The fork banner replaces upstream's badge row; upstream edited the same line in 9.9.0.
+	'README.md': 'ours',
+	# The fork keeps Gradle parallel/caching for CI; upstream removed those lines in 9.9.0.
+	'gradle.properties': 'ours',
+	# Upstream keeps adding link strings next to the fork's own repo link.
+	'app/src/main/res/values/constants.xml': 'fork-links',
+	# Only the import block overlaps: the fork redesign dropped imports upstream still uses.
+	'app/src/main/kotlin/org/koitharu/kotatsu/alternatives/domain/AutoFixUseCase.kt': 'imports',
+	# The fork adds ignoreNsfwFilter on top of upstream's states parameter (9.9.0).
+	'app/src/main/kotlin/org/koitharu/kotatsu/search/domain/SearchV2Helper.kt': 'search-helper',
 }
 
 # app/build.gradle conflicts line by line: the fork's version scheme is what must survive,
@@ -88,11 +98,91 @@ def conflicted_files() -> list[str]:
 	return [line for line in out.splitlines() if line]
 
 
-def resolve_hunk(rule: str, ours: str, theirs: str) -> str:
+URL_GITHUB = re.compile(r'<string name="url_github"[^>]*>([^<]+)</string>')
+STRING_NAME = re.compile(r'<string name="([^"]+)"')
+DROPPED_LINKS = ('url_discord', 'url_weblate')
+
+
+def merge_imports(ours: str, theirs: str) -> str | None:
+	"""Keep the union of both import blocks; refuse if the hunk is not imports-only."""
+	lines = [line for line in (ours + theirs).splitlines() if line.strip()]
+	if not lines or any(not line.lstrip().startswith('import ') for line in lines):
+		return None
+	seen: set[str] = set()
+	out = []
+	for line in lines:
+		key = line.strip()
+		if key not in seen:
+			seen.add(key)
+			out.append(line)
+	return '\n'.join(out) + '\n'
+
+
+def merge_fork_links(ours: str, theirs: str) -> str | None:
+	"""Point the link strings at this fork and keep out the links the fork removed."""
+	match = URL_GITHUB.search(ours) or URL_GITHUB.search(theirs)
+	if match is None:
+		return None
+	repo = match.group(1).rstrip('/')
+	lines = []
+	keys: set[str] = set()
+	for line in theirs.splitlines():
+		name = STRING_NAME.search(line)
+		key = name.group(1) if name else None
+		if key in DROPPED_LINKS:
+			continue
+		if key == 'url_github':
+			line = f'\t<string name="url_github" translatable="false">{repo}</string>'
+		elif key == 'url_download':
+			line = f'\t<string name="url_download" translatable="false">{repo}/releases/latest</string>'
+		lines.append(line)
+		if key:
+			keys.add(key)
+	for line in ours.splitlines():
+		name = STRING_NAME.search(line)
+		key = name.group(1) if name else None
+		if not line.strip() or (key and key in keys):
+			continue
+		lines.append(line)
+	if 'url_github' not in keys:
+		lines.insert(0, f'\t<string name="url_github" translatable="false">{repo}</string>')
+	return '\n'.join(lines) + '\n'
+
+
+def merge_search_helper(ours: str, theirs: str) -> str | None:
+	"""Add the fork's ignoreNsfwFilter parameter to upstream's states signature."""
+	if 'operator fun invoke(' not in theirs or 'ignoreNsfwFilter' not in ours:
+		return None
+	if 'ignoreNsfwFilter' in theirs:
+		return theirs  # upstream adopted the fork's parameter, nothing to add
+	merged, count = re.subn(
+		r'(?m)^(\s*)\): SearchResults\? \{$',
+		r'\1\tignoreNsfwFilter: Boolean = false,\n\1): SearchResults? {',
+		theirs,
+		count=1,
+	)
+	if count != 1:
+		return None
+	guard = 'if (settings.isNsfwContentDisabled && source.isNsfw()) {'
+	if guard not in merged:
+		return None
+	return merged.replace(
+		guard,
+		'if (!ignoreNsfwFilter && settings.isNsfwContentDisabled && source.isNsfw()) {',
+	)
+
+
+def resolve_hunk(rule: str, ours: str, theirs: str) -> str | None:
 	if rule == 'ours':
 		return ours
 	if rule == 'theirs':
 		return theirs
+	if rule == 'imports':
+		return merge_imports(ours, theirs)
+	if rule == 'fork-links':
+		return merge_fork_links(ours, theirs)
+	if rule == 'search-helper':
+		return merge_search_helper(ours, theirs)
 	# 'build-gradle'
 	return ours if any(marker in ours for marker in OURS_MARKERS) else theirs
 
@@ -142,9 +232,18 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 		target = Path(path)
 		text = target.read_text(encoding='utf-8')
-		patched = CONFLICT.sub(lambda m: resolve_hunk(rule, m.group(1), m.group(2)), text)
-		if '<<<<<<<' in patched or '>>>>>>>' in patched:
-			# Nested or malformed block: leave it to a human.
+		failed: list[bool] = []
+
+		def pick(match: re.Match[str]) -> str:
+			value = resolve_hunk(rule, match.group(1), match.group(2))
+			if value is None:
+				failed.append(True)
+				return match.group(0)
+			return value
+
+		patched = CONFLICT.sub(pick, text)
+		if failed or '<<<<<<<' in patched or '>>>>>>>' in patched:
+			# Nested or malformed block, or a rule that refused: leave it to a human.
 			unknown.append(path)
 			continue
 		target.write_text(patched, encoding='utf-8')
